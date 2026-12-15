@@ -1,0 +1,4 @@
+originals/
+compressed/
+__pycache__/
+*.part

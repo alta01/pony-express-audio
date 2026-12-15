@@ -1,0 +1,69 @@
+name: Archive Mixlr recordings
+
+# Runs scripts/archive.py: saves each new Mixlr recording (original to the private
+# originals repo, 64 kbps copy to this repo's monthly release) and rebuilds audio.json.
+# Mixlr drops recordings and expires audio links after 7 days, so this must run often.
+
+# No pull_request trigger on purpose: the ORIGINALS_TOKEN secret must never be
+# reachable from fork PRs.
+on:
+  schedule:
+    # After services, and behind the site's 04:20 refresh.
+    - cron: '40 4 * * 1,2,5'
+    # Daily catch-all for off-schedule services and late uploads. No-op runs
+    # don't commit.
+    - cron: '0 11 * * *'
+  workflow_dispatch: # allows manual trigger from the GitHub Actions tab
+
+permissions:
+  contents: write
+
+# Avoid overlapping runs fighting over the same releases and pushes.
+concurrency:
+  group: archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    name: Archive recordings
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Archive recordings
+        run: python3 scripts/archive.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINALS_TOKEN: ${{ secrets.ORIGINALS_TOKEN }}
+
+      - name: Fail if originals were left behind
+        if: always()
+        run: |
+          if [ -d originals ] && [ -n "$(find originals -type f)" ]; then
+            echo "Files left in originals/ (should be empty):"
+            find originals -type f -printf '%f\n'
+            exit 1
+          fi
+
+      # always(): a run where some recordings failed still saved the others, and their
+      # audio.json entries must be published; one expired recording must not block the rest.
+      - name: Commit and push if changed
+        if: always()
+        run: |
+          if [ -z "$(git status --porcelain audio.json)" ]; then
+            echo "No changes to audio.json — nothing to commit."
+            exit 0
+          fi
+          today=$(date -u +%F)
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add audio.json
+          git commit -m "Update audio.json (${today})"
+          # Someone may have pushed while we ran; replay on top of it.
+          git pull --rebase origin main
+          git push origin HEAD:main
