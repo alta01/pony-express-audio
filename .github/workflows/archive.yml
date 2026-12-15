@@ -50,7 +50,10 @@ jobs:
             exit 1
           fi
 
+      # always(): a run where some recordings failed still saved the others, and their
+      # audio.json entries must be published; one expired recording must not block the rest.
       - name: Commit and push if changed
+        if: always()
         run: |
           if [ -z "$(git status --porcelain audio.json)" ]; then
             echo "No changes to audio.json — nothing to commit."

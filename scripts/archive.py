@@ -52,24 +52,30 @@ def log(msg):
 
 
 def tool(name):
-    found = shutil.which(name) or shutil.which(name, path=r"F:\tools\ffmpeg\bin")
+    """Find a CLI tool on PATH, or in $PONY_TOOLS_DIR (e.g. a local ffmpeg\\bin folder)."""
+    found = shutil.which(name)
+    if not found and os.environ.get("PONY_TOOLS_DIR"):
+        found = shutil.which(name, path=os.environ["PONY_TOOLS_DIR"])
     if not found:
         sys.exit(f"{name} not found")
     return found
 
 
 def run(cmd, env=None):
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          env=env if env is not None else gh_env(None))
     if proc.returncode != 0:
         raise RuntimeError(f"{Path(cmd[0]).name} {cmd[1]} failed: {proc.stderr.strip()[:300]}")
     return proc.stdout
 
 
 def gh_env(repo):
-    """The private repo gets its own scoped token; everything else uses the ambient GH_TOKEN."""
+    """The private repo gets its own scoped token; everything else (public-repo gh calls,
+    ffmpeg, ffprobe) uses the ambient GH_TOKEN and never sees ORIGINALS_TOKEN."""
     env = dict(os.environ)
-    if repo == PRIVATE_REPO and os.environ.get("ORIGINALS_TOKEN"):
-        env["GH_TOKEN"] = os.environ["ORIGINALS_TOKEN"]
+    token = env.pop("ORIGINALS_TOKEN", None)
+    if repo == PRIVATE_REPO and token:
+        env["GH_TOKEN"] = token
     return env
 
 
@@ -118,18 +124,23 @@ def mixlr_recordings():
             attr = raw.get("attributes", {})
             seconds = round(float(attr.get("duration") or 0))
             if not attr.get("url") or not attr.get("created_at"):
+                log(f"WARNING skipping Mixlr recording {raw.get('id')}: "
+                    f"missing {'url' if not attr.get('url') else 'created_at'}")
                 continue
             date = service_date(attr["created_at"], seconds)
             recs.append({"id": str(raw["id"]), "date": date, "url": attr["url"],
-                         "name": f"{date}_{raw['id']}.mp3"})
+                         "seconds": seconds, "name": f"{date}_{raw['id']}.mp3"})
         total = data.get("meta", {}).get("total_pages", 1)
         page += 1
         time.sleep(0.5)
     return recs
 
 
-def download(url, dest):
-    """Stream to a .part file; a short read must never pass for a whole recording."""
+def download(url, dest, ffprobe=None, seconds=0):
+    """Stream to a .part file; a short read must never pass for a whole recording.
+
+    Without a Content-Length the byte count proves nothing, so fall back to ffprobe: the
+    file must parse and be about as long as Mixlr says the recording is."""
     part = dest.with_suffix(".part")
     try:
         with urllib.request.urlopen(url, timeout=120) as resp:
@@ -137,8 +148,16 @@ def download(url, dest):
             with open(part, "wb") as f:
                 shutil.copyfileobj(resp, f, 1 << 20)
         got = part.stat().st_size
-        if expected < 0 or got != expected:
-            raise RuntimeError(f"downloaded {got} bytes, Content-Length said {expected}")
+        if expected >= 0:
+            if got != expected:
+                raise RuntimeError(f"downloaded {got} bytes, Content-Length said {expected}")
+        else:
+            if ffprobe is None:
+                raise RuntimeError(f"downloaded {got} bytes, no Content-Length and no ffprobe to check")
+            length = duration(ffprobe, part)
+            if length <= 0 or (seconds and length < seconds * 0.95 - 5):
+                raise RuntimeError(f"no Content-Length; ffprobe length {length:.0f}s, Mixlr says {seconds}s")
+            log(f"  no Content-Length for {dest.name}; ffprobe length {length:.0f}s accepted")
         part.replace(dest)
     except BaseException:  # incl. IncompleteRead: never leave a .part behind
         part.unlink(missing_ok=True)
@@ -209,6 +228,16 @@ def upload(gh, repo, assets, path, kind):
     assets[tag][path.name] = size
 
 
+def fetch_original(gh, name, dest):
+    """Download an original from the private repo's release (uses ORIGINALS_TOKEN)."""
+    tmpdir = dest.parent
+    run([gh, "release", "download", name[:7], "--repo", PRIVATE_REPO, "--pattern", name,
+         "--dir", str(tmpdir), "--clobber"], gh_env(PRIVATE_REPO))
+    if not dest.exists() or dest.stat().st_size == 0:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"could not fetch {name} from {PRIVATE_REPO}")
+
+
 def public_size(url):
     req = urllib.request.Request(url, method="HEAD")
     with urllib.request.urlopen(req, timeout=60) as resp:  # follows GitHub's redirect
@@ -237,6 +266,8 @@ def write_manifest(public):
 def archive(gh, ids, dry_run):
     ffmpeg, ffprobe = tool("ffmpeg"), tool("ffprobe")
     recs = mixlr_recordings()
+    if not recs:
+        sys.exit("Mixlr API returned zero usable recordings; refusing to continue (API change or outage?)")
     if ids:
         recs = [r for r in recs if r["id"] in ids]
     public, private = release_assets(gh, PUBLIC_REPO), release_assets(gh, PRIVATE_REPO)
@@ -253,15 +284,23 @@ def archive(gh, ids, dry_run):
     for r in sorted(todo, key=lambda r: r["name"]):
         original, small = ORIGINALS / r["name"], COMPRESSED / r["name"]
         try:
-            download(r["url"], original)
+            if has(private, r["name"]) and not has(public, r["name"]):
+                # Mixlr's link may have expired; the saved original is the better source.
+                fetch_original(gh, r["name"], original)
+            else:
+                download(r["url"], original, ffprobe, r["seconds"])
             if not has(private, r["name"]):
                 upload(gh, PRIVATE_REPO, private, original, "original Mixlr MP3")
             if not has(public, r["name"]):
                 compress(ffmpeg, ffprobe, original, small, r["date"])
                 upload(gh, PUBLIC_REPO, public, small, "64 kbps mono MP3")
-                got = public_size(public_url(r["name"]))
-                if got != small.stat().st_size:
-                    raise RuntimeError(f"public URL serves {got} bytes, expected {small.stat().st_size}")
+                try:
+                    got = public_size(public_url(r["name"]))
+                except Exception as exc:  # the upload is already verified; this is a spot check
+                    log(f"WARNING {r['name']}: could not check the public URL: {exc}")
+                else:
+                    if got != small.stat().st_size:
+                        raise RuntimeError(f"public URL serves {got} bytes, expected {small.stat().st_size}")
         except Exception as exc:  # report and keep going; the next run retries
             failures += 1
             log(f"ERROR {r['name']}: {exc}")

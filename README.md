@@ -27,4 +27,11 @@ Mixlr only keeps recordings for a short time, so the Action saves each new one:
   `gh secret set ORIGINALS_TOKEN -R Alta01/pony-express-audio`
 - To run the Action by hand:
   `gh workflow run archive.yml -R Alta01/pony-express-audio`
-- A failed run emails the repo owner.
+- Failure notifications: for scheduled runs, GitHub notifies the user who last edited the
+  cron lines in `archive.yml` (for manual runs, the user who started it), through their
+  Actions notification settings (email and/or web). It is not sent to "the repo owner" as
+  such, so check that account's settings.
+- GitHub auto-disables scheduled workflows after 60 days without repository activity. If
+  the schedule stops, re-enable the workflow from the Actions tab (or run it by hand).
+- `PONY_TOOLS_DIR` (optional) is an extra folder searched for `ffmpeg` and `ffprobe` when
+  running locally and they are not on PATH.
